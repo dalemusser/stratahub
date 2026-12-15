@@ -3,7 +3,6 @@ package mhsbuilds
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -32,6 +31,9 @@ var unitDirPattern = regexp.MustCompile(`^unit\d+$`)
 // maxUploadSize is the maximum allowed upload size (1.5 GB).
 const maxUploadSize = 1536 * 1024 * 1024
 
+// uploadMemory is how much of an upload's form is held in memory.
+const uploadMemory = 32 * 1024 * 1024
+
 // ServeUpload renders the upload form page.
 func (h *Handler) ServeUpload(w http.ResponseWriter, r *http.Request) {
 	data := UploadData{
@@ -43,11 +45,16 @@ func (h *Handler) ServeUpload(w http.ResponseWriter, r *http.Request) {
 
 // HandleUpload processes the uploaded zip, analyzes it, and renders the review page.
 func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
+	// maxUploadSize caps the request; only uploadMemory of it is held in
+	// memory, the rest of the zip goes to a temporary file (the server is a
+	// 32-bit process shared by every workspace).
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+	if err := r.ParseMultipartForm(uploadMemory); err != nil {
 		h.renderUploadError(w, r, "File too large or invalid form data.")
 		return
 	}
 
+	defer r.MultipartForm.RemoveAll()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		h.renderUploadError(w, r, "Please select a zip file to upload.")
@@ -218,7 +225,6 @@ func (h *Handler) uploadUnitFromZip(ctx context.Context, zr *zip.Reader, basePat
 	var files []models.MHSBuildFile
 	var totalSize int64
 	var dataFile, frameworkFile, codeFile string
-	large := map[string][]byte{} // files stored in pieces as well (pieces.go)
 
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -237,29 +243,12 @@ func (h *Handler) uploadUnitFromZip(ctx context.Context, zr *zip.Reader, basePat
 		// S3 destination: unitID/vVersion/relPath
 		s3Key := fmt.Sprintf("%s/v%s/%s", unitID, version, relPath)
 
-		rc, err := f.Open()
+		bf, err := storeZipFile(ctx, h.MHSStorage, f, s3Key)
 		if err != nil {
-			return models.MHSBuild{}, fmt.Errorf("open %s: %w", f.Name, err)
+			return models.MHSBuild{}, err
 		}
-
-		// Read file into memory for upload (individual files within a unit build are manageable)
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return models.MHSBuild{}, fmt.Errorf("read %s: %w", f.Name, err)
-		}
-
-		err = h.MHSStorage.Put(ctx, s3Key, bytes.NewReader(data), &storage.PutOptions{})
-		if err != nil {
-			return models.MHSBuild{}, fmt.Errorf("upload %s to S3: %w", s3Key, err)
-		}
-
-		size := int64(len(data))
-		if size >= models.MHSPieceMinFileBytes {
-			large[s3Key] = data
-		}
-		files = append(files, models.MHSBuildFile{Path: s3Key, Size: size})
-		totalSize += size
+		files = append(files, bf)
+		totalSize += bf.Size
 
 		// Detect key build files
 		name := filepath.Base(f.Name)
@@ -268,9 +257,6 @@ func (h *Handler) uploadUnitFromZip(ctx context.Context, zr *zip.Reader, basePat
 
 	if len(files) == 0 {
 		return models.MHSBuild{}, fmt.Errorf("no files found for %s in zip", unitID)
-	}
-	if err := splitIntoPieces(ctx, h.MHSStorage, files, large); err != nil {
-		return models.MHSBuild{}, err
 	}
 
 	build := models.MHSBuild{
@@ -308,6 +294,52 @@ func (h *Handler) uploadUnitFromZip(ctx context.Context, zr *zip.Reader, basePat
 
 // createCollectionWithUploads creates a new collection inheriting from the newest collection that
 // is not a test collection, and overriding units that were just uploaded.
+// storeZipFile stores one file of an uploaded zip at s3Key, and its pieces
+// when it is large (pieces.go). The file goes through a temporary file on
+// disk, so memory holds one piece at most whatever the build's size: the
+// server is a 32-bit process shared by every workspace, and holding whole
+// files ran it out of memory on a four-unit upload (2026-12-15).
+func storeZipFile(ctx context.Context, st storage.Store, f *zip.File, s3Key string) (models.MHSBuildFile, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return models.MHSBuildFile{}, fmt.Errorf("open %s: %w", f.Name, err)
+	}
+	tmp, err := os.CreateTemp("", "mhsbuild-file-*")
+	if err != nil {
+		rc.Close()
+		return models.MHSBuildFile{}, fmt.Errorf("temp file for %s: %w", f.Name, err)
+	}
+	defer func() {
+		tmp.Close()
+		os.Remove(tmp.Name())
+	}()
+	size, err := io.Copy(tmp, rc)
+	rc.Close()
+	if err != nil {
+		return models.MHSBuildFile{}, fmt.Errorf("read %s: %w", f.Name, err)
+	}
+
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return models.MHSBuildFile{}, fmt.Errorf("rewind %s: %w", f.Name, err)
+	}
+	if err := st.Put(ctx, s3Key, tmp, &storage.PutOptions{}); err != nil {
+		return models.MHSBuildFile{}, fmt.Errorf("upload %s to S3: %w", s3Key, err)
+	}
+
+	bf := models.MHSBuildFile{Path: s3Key, Size: size}
+	if size >= models.MHSPieceMinFileBytes {
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return models.MHSBuildFile{}, fmt.Errorf("rewind %s: %w", f.Name, err)
+		}
+		n, err := putPieces(ctx, st, s3Key, tmp, size)
+		if err != nil {
+			return models.MHSBuildFile{}, err
+		}
+		bf.Pieces = n
+	}
+	return bf, nil
+}
+
 func (h *Handler) createCollectionWithUploads(ctx context.Context, name, description string, testOnly bool, newBuilds []models.MHSBuild, createdByID primitive.ObjectID, createdByName string) (models.MHSCollection, error) {
 	// Build a map of new builds by unit ID
 	newBuildMap := make(map[string]models.MHSBuild, len(newBuilds))

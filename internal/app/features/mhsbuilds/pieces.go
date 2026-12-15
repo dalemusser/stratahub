@@ -2,7 +2,6 @@
 package mhsbuilds
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -72,27 +71,6 @@ func piecesPresent(ctx context.Context, st storage.Store, f models.MHSBuildFile)
 	}
 	li, err := st.Head(ctx, models.MHSPiecePath(f.Path, count-1))
 	return err == nil && li != nil && li.Size == last
-}
-
-// splitIntoPieces stores pieces for every large file of files whose data is
-// in memory (an upload), and sets their counts.
-func splitIntoPieces(ctx context.Context, st storage.Store, files []models.MHSBuildFile, data map[string][]byte) error {
-	for i := range files {
-		f := &files[i]
-		if f.Size < models.MHSPieceMinFileBytes {
-			continue
-		}
-		b, ok := data[f.Path]
-		if !ok {
-			continue
-		}
-		n, err := putPieces(ctx, st, f.Path, bytes.NewReader(b), f.Size)
-		if err != nil {
-			return err
-		}
-		f.Pieces = n
-	}
-	return nil
 }
 
 // ensureBuildPieces makes sure every large file of a unit build has its
