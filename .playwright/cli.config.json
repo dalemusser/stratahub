@@ -2,9 +2,17 @@
   "browser": {
     "browserName": "chromium",
     "userDataDir": "./.playwright/profile",
-    "launchOptions": { "headless": false },
+    "launchOptions": {
+      "headless": false,
+      "args": [
+        "--mute-audio"
+      ]
+    },
     "contextOptions": {
-      "viewport": { "width": 1440, "height": 900 },
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
       "deviceScaleFactor": 2,
       "colorScheme": "light"
     }
