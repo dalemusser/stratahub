@@ -38,6 +38,9 @@ func (h *Handler) ServeUnits(w http.ResponseWriter, r *http.Request) {
 			h.ErrLog.LogServerError(w, r, "load MHS progress failed", err, "Couldn't load your Mission HydroSci progress. Please try again.", "/dashboard")
 			return
 		}
+		if user.Role == "member" {
+			progress = h.completeFinishedUnit(r.Context(), wsID, userID, progress, manifest)
+		}
 		currentUnit = progress.CurrentUnit
 		completedUnits = progress.CompletedUnits
 		isComplete = progress.CurrentUnit == "complete"

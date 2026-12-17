@@ -54,6 +54,15 @@ func (h *Handler) ServePlay(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
+				// A finished unit the game never reported: complete it and let the
+				// units page offer the next one, instead of starting it again.
+				if unitID == progress.CurrentUnit {
+					if updated := h.completeFinishedUnit(r.Context(), wsID, userOID, progress, manifest); updated.CurrentUnit != unitID {
+						http.Redirect(w, r, "/missionhydrosci/units", http.StatusSeeOther)
+						return
+					}
+				}
+
 				// Allow access to the current unit and any completed unit
 				allowed := unitID == progress.CurrentUnit
 				if !allowed {

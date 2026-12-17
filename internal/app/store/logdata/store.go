@@ -101,6 +101,44 @@ func (s *Store) HasEntrySince(ctx context.Context, game, userID string, since ti
 	return true, nil
 }
 
+// HasEventSince reports whether the user has an entry with the event key that
+// arrived at or after since and, by the device's own clock, did not happen
+// more than slack before it. The second condition leaves out an old event the
+// game sends again later (it resends entries it could not deliver); an entry
+// without a readable device time counts by its arrival. Uses the
+// {game, user_id, eventKey, _id} index.
+func (s *Store) HasEventSince(ctx context.Context, game, userID, eventKey string, since time.Time, slack time.Duration) (bool, error) {
+	cur, err := s.c.Find(ctx, bson.M{
+		"game":     game,
+		"user_id":  userID,
+		"eventKey": eventKey,
+		"_id":      bson.M{"$gte": primitive.NewObjectIDFromTimestamp(since.UTC())},
+	}, options.Find().SetProjection(bson.M{"timestamp": 1}).SetLimit(50))
+	if err != nil {
+		return false, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var e struct {
+			Timestamp any `bson:"timestamp"`
+		}
+		if err := cur.Decode(&e); err != nil {
+			return false, err
+		}
+		var at time.Time
+		switch t := e.Timestamp.(type) {
+		case string: // the game's form, e.g. "2026-12-16T21:57:34.3170000Z"
+			at, _ = time.Parse(time.RFC3339, t)
+		case primitive.DateTime:
+			at = t.Time()
+		}
+		if at.IsZero() || !at.Before(since.Add(-slack)) {
+			return true, nil
+		}
+	}
+	return false, cur.Err()
+}
+
 // CountForUser returns the total number of log entries for a user in a game.
 // userID is the 24-char hex string of stratahub.users._id.
 func (s *Store) CountForUser(ctx context.Context, game, userID string) (int64, error) {
